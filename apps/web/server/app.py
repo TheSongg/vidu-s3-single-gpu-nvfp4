@@ -11,7 +11,7 @@ WORK=Path(os.getenv("VIDU_WORKSPACE",ROOT/"vidu-s3-workspace")).resolve()
 VIDU=Path(os.getenv("VIDU_S3_ROOT",WORK/"Vidu-S3")).resolve()
 MODELS=Path(os.getenv("VIDU_MODEL_ROOT",WORK/"models")).resolve()
 CACHE=Path(os.getenv("VIDU_QUANT_CACHE",WORK/"quant_cache")).resolve()
-IMAGE=Path(os.getenv("AVATAR_IMAGE",ROOT/"assets/avatar_example_image.png")).resolve()
+IMAGE=Path(os.getenv("AVATAR_IMAGE",VIDU/"assets/avatar_example_image.png")).resolve()
 RUNNER=ROOT/"apps/web/server/stream_avatar.py"
 OUTPUT=Path(os.getenv("AVATAR_LIVE_OUTPUT",WORK/"live_sessions")).resolve()
 app=FastAPI(title="Vidu S3 Live Avatar",version="0.1.0")
@@ -53,8 +53,17 @@ async def tts(text,path):
     path.write_bytes(audio)
 
 def duration(path):
+    import math
+    import numpy as np
     import soundfile as sf
-    info=sf.info(str(path)); return max(1.0,round((info.frames/info.samplerate)*2)/2)
+    audio, rate = sf.read(str(path), dtype="float32", always_2d=True)
+    seconds = len(audio) / rate
+    target = max(1.0, math.ceil(seconds * 2) / 2)
+    target_frames = round(target * rate)
+    if len(audio) < target_frames:
+        audio = np.pad(audio, ((0, target_frames-len(audio)), (0, 0)))
+        sf.write(str(path), audio, rate, subtype="PCM_16")
+    return target
 
 async def process_turn(s,text):
     sid=s["id"]
@@ -85,6 +94,9 @@ async def process_turn(s,text):
         await emit(sid,{"type":"turn_complete","turn":turn})
     except Exception as e: await emit(sid,{"type":"error","message":str(e)})
     finally: s["busy"]=False
+
+@app.get("/")
+async def index(): return FileResponse(ROOT/"apps/web/index.html")
 
 @app.get("/api/health")
 async def health(): return {"ok":True,"active_session":active["id"] if active else None}
@@ -127,27 +139,16 @@ async def stream(sid:str):
     if not s or s["id"]!=sid: raise HTTPException(404,"Session not found")
     async def body():
         sent=set()
+        # Keep the MJPEG connection alive across multiple turns in one session.
         while active and active["id"]==sid:
             folder=s.get("frames")
             if folder:
-                for p in sorted(Path(folder).glob("*.jpg")):
-                    if p.name in sent: continue
-                    sent.add(p.name); b=p.read_bytes()
-                    yield b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "+str(len(b)).encode()+b"\r\n\r\n"+b+b"\r\n"
-            if not s["busy"]: break
+                for path in sorted(Path(folder).glob("*.jpg")):
+                    key=str(path)
+                    if key in sent: continue
+                    sent.add(key); data=path.read_bytes()
+                    yield (b"--frame\\r\\nContent-Type: image/jpeg\\r\\nContent-Length: "
+                           + str(len(data)).encode()+b"\\r\\n\\r\\n"+data+b"\\r\\n")
             await asyncio.sleep(.04)
     return StreamingResponse(body(),media_type="multipart/x-mixed-replace; boundary=frame")
 
-@app.delete("/api/session/{sid}")
-async def close(sid:str):
-    global active
-    async with lock:
-        s=active
-        if not s or s["id"]!=sid: raise HTTPException(404,"Session not found")
-        proc=s.get("proc")
-        if proc and proc.returncode is None:
-            proc.terminate()
-            try: await asyncio.wait_for(proc.wait(),5)
-            except asyncio.TimeoutError: proc.kill(); await proc.wait()
-        shutil.rmtree(s["dir"],ignore_errors=True); sockets.pop(sid,None); active=None
-        return {"closed":True}
